@@ -2,6 +2,9 @@
 
 A cross-platform desktop application that merges CW (Morse Code) sidetone with your microphone audio for video conferencing. Perfect for amateur radio operators who want to send Morse code during Zoom, Teams, Discord, or other video calls.
 
+> [!WARNING]
+> **macOS support is not stable yet.** The Mac version is still a work in progress. Expect bugs, audio routing problems, and missing pieces. Windows and Linux are the stable platforms right now. If you try it on a Mac, please report what you run into on the [Issues](https://github.com/Vail-CW/vail-zoomer/issues) page.
+
 ## What It Does
 
 Vail Zoomer bridges three audio streams:
@@ -26,8 +29,8 @@ This allows you to simultaneously speak and send Morse code in video calls, with
 Download the latest release for your operating system from the [Releases](https://github.com/Vail-CW/vail-zoomer/releases) page:
 
 - **Windows**: `Vail.Zoomer_x.x.x_x64-setup.exe` or portable `.msi`
-- **macOS (Apple Silicon)**: `Vail.Zoomer_x.x.x_aarch64.dmg`
-- **macOS (Intel)**: `Vail.Zoomer_x.x.x_x64.dmg`
+- **macOS (Apple Silicon)**: `Vail.Zoomer_x.x.x_aarch64.dmg` (work in progress, not stable)
+- **macOS (Intel)**: `Vail.Zoomer_x.x.x_x64.dmg` (work in progress, not stable)
 - **Linux**: `vail-zoomer_x.x.x_amd64.AppImage`, `.deb`, or `.rpm`
 
 > **Security Note**: If you see a security warning when opening the app, see the [First Launch Security Warnings](#first-launch-security-warnings) section below.
