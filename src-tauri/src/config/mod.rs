@@ -1,3 +1,4 @@
+use crate::logln;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::path::PathBuf;
@@ -123,34 +124,34 @@ impl Settings {
         let path = match Self::config_path() {
             Some(p) => p,
             None => {
-                eprintln!("[settings] Could not determine config path");
+                logln!("[settings] Could not determine config path");
                 return Self::default();
             }
         };
 
-        eprintln!("[settings] Config path: {:?}", path);
+        logln!("[settings] Config path: {:?}", path);
 
         if !path.exists() {
-            eprintln!("[settings] Config file does not exist, using defaults");
+            logln!("[settings] Config file does not exist, using defaults");
             return Self::default();
         }
 
         let contents = match fs::read_to_string(&path) {
             Ok(c) => c,
             Err(e) => {
-                eprintln!("[settings] Failed to read config file: {}", e);
+                logln!("[settings] Failed to read config file: {}", e);
                 return Self::default();
             }
         };
 
         match serde_json::from_str(&contents) {
             Ok(settings) => {
-                eprintln!("[settings] Loaded settings from {:?}", path);
+                logln!("[settings] Loaded settings from {:?}", path);
                 settings
             }
             Err(e) => {
-                eprintln!("[settings] Failed to parse config file: {}", e);
-                eprintln!("[settings] File contents: {}", contents);
+                logln!("[settings] Failed to parse config file: {}", e);
+                logln!("[settings] File contents: {}", contents);
                 Self::default()
             }
         }
@@ -161,7 +162,7 @@ impl Settings {
         use std::io::Write;
 
         let path = Self::config_path().ok_or("Could not determine config directory")?;
-        eprintln!("[settings] Saving to {:?}", path);
+        logln!("[settings] Saving to {:?}", path);
 
         // Create parent directory if it doesn't exist
         if let Some(parent) = path.parent() {
@@ -179,7 +180,7 @@ impl Settings {
         file.sync_all()
             .map_err(|e| format!("Failed to sync config file: {}", e))?;
 
-        eprintln!("[settings] Successfully saved settings to {:?}", path);
+        logln!("[settings] Successfully saved settings to {:?}", path);
         Ok(())
     }
 }

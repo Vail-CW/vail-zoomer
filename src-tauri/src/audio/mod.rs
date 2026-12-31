@@ -1,3 +1,4 @@
+mod devices;
 mod sidetone;
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -8,12 +9,14 @@ use ringbuf::{
     traits::{Consumer, Observer, Producer, Split},
     HeapCons, HeapProd, HeapRb,
 };
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
 use crate::config::{BufferSizeMode, Settings};
+use crate::logln;
 
 #[cfg(target_os = "linux")]
 use std::process::Command;
@@ -150,10 +153,11 @@ extern "C" {
     fn check_microphone_permission() -> i32;
 }
 
+pub use devices::{DeviceLists, DeviceScanner};
 pub use sidetone::SidetoneGenerator;
 
 /// Device info with display name and internal name for selection
-#[derive(Clone, serde::Serialize)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
 pub struct DeviceInfo {
     /// User-friendly display name
     pub display_name: String,
@@ -195,6 +199,15 @@ const KEY_QUEUE_CAPACITY: usize = 256;
 /// Auto-restart policy after a stream error.
 const RESTART_ATTEMPTS: u32 = 3;
 const RESTART_BACKOFF: Duration = Duration::from_millis(500);
+
+/// Streams that open fine and then fail again would otherwise be rebuilt
+/// forever, which bogs down the system audio service. Give up once this many
+/// recoveries were needed within the window.
+const MAX_RECOVERIES: usize = 5;
+const RECOVERY_WINDOW: Duration = Duration::from_secs(60);
+
+/// Opening a set of streams slower than this is worth a log line of its own.
+const SLOW_OPEN: Duration = Duration::from_millis(1000);
 
 /// Sidetone routing mode
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -355,7 +368,9 @@ impl AudioEngineHandle {
     /// Create a new audio engine handle and spawn the audio thread.
     /// Call `apply_settings` afterwards to push the rest of the saved settings.
     pub fn new(frequency: f32, volume: f32) -> Result<Self, String> {
-        let (command_tx, command_rx) = bounded::<AudioCommand>(16);
+        // Unbounded: senders hold the engine lock and some run on the UI thread,
+        // so they must never wait for an audio thread stuck in a slow driver.
+        let (command_tx, command_rx) = unbounded::<AudioCommand>();
         let shared = Arc::new(Shared::new(frequency, volume));
         let subscribers: Subscribers = Arc::new(parking_lot::Mutex::new(Vec::new()));
 
@@ -372,56 +387,6 @@ impl AudioEngineHandle {
         let (tx, rx) = unbounded();
         self.subscribers.lock().push(tx);
         rx
-    }
-
-    /// List available audio output devices with friendly names
-    pub fn list_output_devices() -> Vec<DeviceInfo> {
-        #[cfg(target_os = "linux")]
-        {
-            if let Some(devices) = list_pulseaudio_sinks() {
-                return devices;
-            }
-        }
-
-        // Fallback to cpal names (used on Windows/macOS or if PulseAudio unavailable)
-        let host = cpal::default_host();
-        host.output_devices()
-            .map(|devices| {
-                devices
-                    .filter_map(|d| {
-                        d.name().ok().map(|name| DeviceInfo {
-                            display_name: name.clone(),
-                            internal_name: name,
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
-    }
-
-    /// List available audio input devices with friendly names
-    pub fn list_input_devices() -> Vec<DeviceInfo> {
-        #[cfg(target_os = "linux")]
-        {
-            if let Some(devices) = list_pulseaudio_sources() {
-                return devices;
-            }
-        }
-
-        // Fallback to cpal names (used on Windows/macOS or if PulseAudio unavailable)
-        let host = cpal::default_host();
-        host.input_devices()
-            .map(|devices| {
-                devices
-                    .filter_map(|d| {
-                        d.name().ok().map(|name| DeviceInfo {
-                            display_name: name.clone(),
-                            internal_name: name,
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default()
     }
 
     /// Push every audio-relevant saved setting into the live engine. Safe to
@@ -568,8 +533,12 @@ impl AudioEngineHandle {
     /// Set sidetone routing mode. Takes effect immediately; a local-monitor
     /// stream is created on demand if the engine is running without one.
     pub fn set_sidetone_route(&self, route: SidetoneRoute) {
-        self.shared.route.store(route as u32, Ordering::Relaxed);
-        let _ = self.command_tx.try_send(AudioCommand::SetSidetoneRoute);
+        // Settings are re-applied on every slider tick; only bother the audio
+        // thread when the route really changed.
+        let prev = self.shared.route.swap(route as u32, Ordering::Relaxed);
+        if prev != route as u32 {
+            let _ = self.command_tx.send(AudioCommand::SetSidetoneRoute);
+        }
     }
 
     /// Get current sidetone routing mode
@@ -656,6 +625,58 @@ impl Drop for AudioEngineHandle {
     }
 }
 
+/// List available audio output devices with friendly names
+#[cfg(any(test, not(windows)))]
+fn list_output_devices() -> Vec<DeviceInfo> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(devices) = list_pulseaudio_sinks() {
+            return devices;
+        }
+    }
+
+    // Fallback to cpal names (used on macOS or if PulseAudio unavailable)
+    let host = cpal::default_host();
+    host.output_devices()
+        .map(|devices| {
+            devices
+                .filter_map(|d| {
+                    d.name().ok().map(|name| DeviceInfo {
+                        display_name: name.clone(),
+                        internal_name: name,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// List available audio input devices with friendly names
+#[cfg(any(test, not(windows)))]
+fn list_input_devices() -> Vec<DeviceInfo> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(devices) = list_pulseaudio_sources() {
+            return devices;
+        }
+    }
+
+    // Fallback to cpal names (used on macOS or if PulseAudio unavailable)
+    let host = cpal::default_host();
+    host.input_devices()
+        .map(|devices| {
+            devices
+                .filter_map(|d| {
+                    d.name().ok().map(|name| DeviceInfo {
+                        display_name: name.clone(),
+                        internal_name: name,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
 /// Devices used by the last Start, remembered for auto-restart and for lazily
 /// creating the local-monitor stream.
 #[derive(Clone)]
@@ -688,7 +709,21 @@ impl Engine {
     /// monitor stream. Only a main-output failure is an error; a missing mic or
     /// local device is logged and the rest keeps working.
     fn build_streams(&mut self, cfg: &StartConfig) -> Result<(), String> {
+        let started = Instant::now();
+        let result = self.build_streams_inner(cfg);
+        let took = started.elapsed();
+        logln!(
+            "[audio] Opening streams took {} ms{}",
+            took.as_millis(),
+            if took >= SLOW_OPEN { " (SLOW)" } else { "" }
+        );
+        result
+    }
+
+    fn build_streams_inner(&mut self, cfg: &StartConfig) -> Result<(), String> {
+        let started = Instant::now();
         self.drop_main_streams();
+        logln!("[audio] Closed old streams in {} ms", started.elapsed().as_millis());
         let shared = &self.shared;
 
         // Stale edges from before this (re)start must not replay.
@@ -698,7 +733,8 @@ impl Engine {
         // Output rate is resolved up-front so the mic resampler can target it.
         // Without this, a 44.1 kHz mic feeding a 48 kHz cable sounds garbled.
         let target_rate = query_output_sample_rate(cfg.output_device.as_deref());
-        eprintln!("[audio] Target output sample rate (for mic resampler): {} Hz", target_rate);
+        logln!("[audio] Output lookup done at {} ms", started.elapsed().as_millis());
+        logln!("[audio] Target output sample rate (for mic resampler): {} Hz", target_rate);
 
         // Fresh ring per start (no stale data), pre-filled with silence to the
         // target fill so the output doesn't start by underrunning.
@@ -720,12 +756,14 @@ impl Engine {
             Ok(stream) => match stream.play() {
                 Ok(()) => {
                     self.input_stream = Some(stream);
-                    eprintln!("[audio] Mic input started: {:?}", cfg.input_device);
+                    logln!("[audio] Mic input started: {:?}", cfg.input_device);
                 }
-                Err(e) => eprintln!("[audio] Failed to start mic input: {}", e),
+                Err(e) => logln!("[audio] Failed to start mic input: {}", e),
             },
-            Err(e) => eprintln!("[audio] Failed to create mic input stream: {}", e),
+            Err(e) => logln!("[audio] Failed to create mic input stream: {}", e),
         }
+
+        logln!("[audio] Mic step done at {} ms", started.elapsed().as_millis());
 
         let stream = create_output_stream(
             cfg.output_device.as_deref(),
@@ -736,7 +774,7 @@ impl Engine {
         )?;
         stream.play().map_err(|e| format!("Failed to start audio output: {}", e))?;
         self.output_stream = Some(stream);
-        eprintln!("[audio] Audio output started");
+        logln!("[audio] Audio output started at {} ms", started.elapsed().as_millis());
 
         self.config = Some(cfg.clone());
         self.running = true;
@@ -750,16 +788,16 @@ impl Engine {
             return;
         }
         let local_device = self.config.as_ref().and_then(|c| c.local_device.clone());
-        eprintln!("[audio] Creating local output stream with device: {:?}", local_device);
+        logln!("[audio] Creating local output stream with device: {:?}", local_device);
         match create_local_output_stream(local_device.as_deref(), Arc::clone(&self.shared), self.fault_tx.clone()) {
             Ok(stream) => match stream.play() {
                 Ok(()) => {
                     self.local_stream = Some(stream);
-                    eprintln!("[audio] Local sidetone output started");
+                    logln!("[audio] Local sidetone output started");
                 }
-                Err(e) => eprintln!("[audio] Failed to start local output: {}", e),
+                Err(e) => logln!("[audio] Failed to start local output: {}", e),
             },
-            Err(e) => eprintln!("[audio] Failed to create local output stream: {}", e),
+            Err(e) => logln!("[audio] Failed to create local output stream: {}", e),
         }
     }
 
@@ -773,15 +811,15 @@ impl Engine {
             Ok(stream) => match stream.play() {
                 Ok(()) => {
                     self.playback_stream = Some(stream);
-                    eprintln!("[audio] Playback started");
+                    logln!("[audio] Playback started");
                 }
                 Err(e) => {
-                    eprintln!("[audio] Failed to start playback: {}", e);
+                    logln!("[audio] Failed to start playback: {}", e);
                     self.shared.is_playing.store(false, Ordering::Relaxed);
                 }
             },
             Err(e) => {
-                eprintln!("[audio] Failed to create playback stream: {}", e);
+                logln!("[audio] Failed to create playback stream: {}", e);
                 self.shared.is_playing.store(false, Ordering::Relaxed);
             }
         }
@@ -800,6 +838,35 @@ struct Restart {
     next_at: Instant,
 }
 
+/// Counts recent recoveries so a stream that keeps dying is eventually left alone.
+#[derive(Default)]
+struct RecoveryLimiter {
+    recent: VecDeque<Instant>,
+}
+
+impl RecoveryLimiter {
+    /// Record a recovery at `now`; false means there have been too many.
+    fn allow(&mut self, now: Instant) -> bool {
+        while self.recent.front().map_or(false, |t| now.duration_since(*t) > RECOVERY_WINDOW) {
+            self.recent.pop_front();
+        }
+        if self.recent.len() >= MAX_RECOVERIES {
+            return false;
+        }
+        self.recent.push_back(now);
+        true
+    }
+
+    fn reset(&mut self) {
+        self.recent.clear();
+    }
+}
+
+/// True if a queued Start is pointless because a later Start or Stop follows.
+fn superseded(pending: &VecDeque<AudioCommand>) -> bool {
+    pending.iter().any(|c| matches!(c, AudioCommand::Start { .. } | AudioCommand::Stop))
+}
+
 /// Audio thread that owns the cpal Streams (not Send)
 fn audio_thread(command_rx: Receiver<AudioCommand>, shared: Arc<Shared>, subscribers: Subscribers) {
     let (fault_tx, fault_rx) = bounded::<StreamFault>(16);
@@ -814,6 +881,8 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared: Arc<Shared>, subscri
         running: false,
     };
     let mut restart: Option<Restart> = None;
+    let mut recoveries = RecoveryLimiter::default();
+    let mut pending: VecDeque<AudioCommand> = VecDeque::new();
 
     loop {
         // Wake at least every 50 ms to poll stream faults, sooner if a restart is due.
@@ -822,18 +891,28 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared: Arc<Shared>, subscri
             wait = wait.min(r.next_at.saturating_duration_since(Instant::now()));
         }
 
-        match command_rx.recv_timeout(wait) {
+        let command = match pending.pop_front() {
+            Some(c) => Ok(c),
+            None => command_rx.recv_timeout(wait),
+        };
+        pending.extend(command_rx.try_iter());
+
+        match command {
+            Ok(AudioCommand::Start { .. }) if superseded(&pending) => {
+                logln!("[audio] Skipping a start that was already replaced by a newer request");
+            }
             Ok(AudioCommand::Start { output_device, input_device, local_device }) => {
-                eprintln!("[audio] === Starting audio ===");
-                eprintln!("[audio] Output device: {:?}", output_device);
-                eprintln!("[audio] Input device: {:?}", input_device);
-                eprintln!("[audio] Local device: {:?}", local_device);
-                eprintln!("[audio] Sidetone route: {:?} (0=OutputOnly, 1=LocalOnly, 2=Both)", shared.route() as u32);
+                logln!("[audio] === Starting audio ===");
+                logln!("[audio] Output device: {:?}", output_device);
+                logln!("[audio] Input device: {:?}", input_device);
+                logln!("[audio] Local device: {:?}", local_device);
+                logln!("[audio] Sidetone route: {:?} (0=OutputOnly, 1=LocalOnly, 2=Both)", shared.route() as u32);
 
                 restart = None;
+                recoveries.reset();
                 let cfg = StartConfig { output_device, input_device, local_device };
                 if let Err(e) = engine.build_streams(&cfg) {
-                    eprintln!("[audio] Failed to start audio: {}", e);
+                    logln!("[audio] Failed to start audio: {}", e);
                     engine.running = false;
                     emit(&subscribers, AudioEvent::StreamError { stream: "output", message: e });
                 }
@@ -850,17 +929,17 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared: Arc<Shared>, subscri
                 engine.ensure_local_stream();
             }
             Ok(AudioCommand::StartTestRecording) => {
-                eprintln!("[audio] Starting test recording...");
+                logln!("[audio] Starting test recording...");
             }
             Ok(AudioCommand::StopTestRecording) => {
-                eprintln!("[audio] Stopped test recording. Samples: {}", shared.recording_buffer.lock().len());
+                logln!("[audio] Stopped test recording. Samples: {}", shared.recording_buffer.lock().len());
             }
             Ok(AudioCommand::StartPlayback { device }) => {
-                eprintln!("[audio] Starting playback on device: {:?}", device);
+                logln!("[audio] Starting playback on device: {:?}", device);
                 engine.start_playback(device.as_deref());
             }
             Ok(AudioCommand::StopPlayback) => {
-                eprintln!("[audio] Stopping playback");
+                logln!("[audio] Stopping playback");
                 engine.playback_stream = None;
             }
             Ok(AudioCommand::Shutdown) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
@@ -873,7 +952,7 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared: Arc<Shared>, subscri
 
         // Surface faults reported by stream error callbacks.
         while let Ok(fault) = fault_rx.try_recv() {
-            eprintln!("[audio] {} stream error: {}", fault.stream, fault.message);
+            logln!("[audio] {} stream error: {}", fault.stream, fault.message);
             if fault.stream == "playback" {
                 shared.is_playing.store(false, Ordering::Relaxed);
                 emit(&subscribers, AudioEvent::StreamError { stream: fault.stream, message: fault.message });
@@ -887,6 +966,15 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared: Arc<Shared>, subscri
                 emit(&subscribers, AudioEvent::DeviceLost);
             }
             emit(&subscribers, AudioEvent::StreamError { stream: fault.stream, message: fault.message });
+            if !recoveries.allow(Instant::now()) {
+                logln!("[audio] Giving up: {} recoveries within {} s", MAX_RECOVERIES, RECOVERY_WINDOW.as_secs());
+                engine.running = false;
+                engine.drop_main_streams();
+                emit(&subscribers, AudioEvent::RestartFailed {
+                    message: "Audio stopped because a device kept failing. Choose a different device in Settings, or restart Vail Zoomer.".to_string(),
+                });
+                continue;
+            }
             restart = Some(Restart { attempt: 0, next_at: Instant::now() + RESTART_BACKOFF });
         }
 
@@ -904,7 +992,7 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared: Arc<Shared>, subscri
             if r.attempt >= RESTART_ATTEMPTS {
                 cfg = StartConfig { output_device: None, input_device: None, local_device: None };
             }
-            eprintln!("[audio] Restart attempt {}/{}", r.attempt, RESTART_ATTEMPTS);
+            logln!("[audio] Restart attempt {}/{}", r.attempt, RESTART_ATTEMPTS);
             match engine.build_streams(&cfg) {
                 Ok(()) => {
                     // Dropping the old streams can raise stale errors; discard them.
@@ -1423,7 +1511,7 @@ fn pick_stream_config(device: &Device, supported: &SupportedStreamConfig, mode: 
         SupportedBufferSize::Unknown => false,
     };
     if !in_range {
-        eprintln!("[audio] Buffer size {} not supported by device, using default", frames);
+        logln!("[audio] Buffer size {} not supported by device, using default", frames);
         return config;
     }
     let mut candidate = config.clone();
@@ -1438,12 +1526,34 @@ fn pick_stream_config(device: &Device, supported: &SupportedStreamConfig, mode: 
         _ => false,
     };
     if ok {
-        eprintln!("[audio] Using fixed buffer of {} frames", frames);
+        logln!("[audio] Using fixed buffer of {} frames", frames);
         config = candidate;
     } else {
-        eprintln!("[audio] Device rejected fixed buffer of {} frames, using default", frames);
+        logln!("[audio] Device rejected fixed buffer of {} frames, using default", frames);
     }
     config
+}
+
+/// Find a device by exact name without probing every other device's formats,
+/// which is what cpal's `output_devices()` / `input_devices()` do on Windows.
+/// The config check only touches the match, and rules out a device of the
+/// other direction that happens to share the name.
+#[cfg(windows)]
+fn find_device(host: &cpal::Host, name: &str, input: bool) -> Option<Device> {
+    host.devices().ok()?.find(|d| {
+        d.name().map_or(false, |n| n == name)
+            && if input { d.default_input_config().is_ok() } else { d.default_output_config().is_ok() }
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn find_device(host: &cpal::Host, name: &str, input: bool) -> Option<Device> {
+    let matches = |d: &Device| d.name().map_or(false, |n| n == name);
+    if input {
+        host.input_devices().ok()?.find(matches)
+    } else {
+        host.output_devices().ok()?.find(matches)
+    }
 }
 
 /// Find an output device by name (non-Linux) or the generic pipewire/default
@@ -1454,7 +1564,7 @@ fn resolve_output_device(device_name: Option<&str>, what: &str) -> Result<(Devic
 
     #[cfg(target_os = "linux")]
     {
-        eprintln!("[audio] Looking for 'pipewire' or 'default' ALSA device for {}...", what);
+        logln!("[audio] Looking for 'pipewire' or 'default' ALSA device for {}...", what);
         let devices: Vec<_> = host.output_devices().map_err(|e| e.to_string())?.collect();
         let dev = devices
             .iter()
@@ -1462,9 +1572,9 @@ fn resolve_output_device(device_name: Option<&str>, what: &str) -> Result<(Devic
             .cloned()
             .or_else(|| host.default_output_device())
             .ok_or_else(|| format!("No pipewire/default output device for {}", what))?;
-        eprintln!("[audio] Using ALSA {} device: {:?}", what, dev.name());
+        logln!("[audio] Using ALSA {} device: {:?}", what, dev.name());
         if let Some(name) = device_name {
-            eprintln!("[audio] Will route {} to PulseAudio sink: {}", what, name);
+            logln!("[audio] Will route {} to PulseAudio sink: {}", what, name);
         }
         Ok((dev, device_name.map(|s| s.to_string())))
     }
@@ -1472,18 +1582,15 @@ fn resolve_output_device(device_name: Option<&str>, what: &str) -> Result<(Devic
     #[cfg(not(target_os = "linux"))]
     {
         let device = if let Some(name) = device_name {
-            let devices: Vec<_> = host.output_devices().map_err(|e| e.to_string())?.collect();
             // Falls back to the default device if the named one is gone.
-            devices
-                .iter()
-                .find(|d| d.name().map(|n| n == name).unwrap_or(false))
-                .cloned()
+            find_device(&host, name, false)
                 .or_else(|| host.default_output_device())
                 .ok_or_else(|| format!("{} device '{}' not found", what, name))?
         } else {
             host.default_output_device()
                 .ok_or_else(|| format!("No default output device for {}", what))?
         };
+        logln!("[audio] Using {} device: {:?}", what, device.name());
         Ok((device, None))
     }
 }
@@ -1507,11 +1614,11 @@ fn create_input_stream(
     #[cfg(target_os = "macos")]
     {
         let status = unsafe { check_microphone_permission() };
-        eprintln!("[audio] macOS mic permission status: {} (0=notDetermined, 1=restricted, 2=denied, 3=authorized)", status);
+        logln!("[audio] macOS mic permission status: {} (0=notDetermined, 1=restricted, 2=denied, 3=authorized)", status);
 
-        eprintln!("[audio] Requesting microphone permission...");
+        logln!("[audio] Requesting microphone permission...");
         let result = unsafe { request_microphone_permission() };
-        eprintln!("[audio] Microphone permission result: {} (1=granted, 0=denied, -1=timeout)", result);
+        logln!("[audio] Microphone permission result: {} (1=granted, 0=denied, -1=timeout)", result);
 
         if result != 1 {
             return Err("Microphone permission denied. Please enable in System Settings > Privacy & Security > Microphone".to_string());
@@ -1524,15 +1631,15 @@ fn create_input_stream(
     // The device_name parameter is a PulseAudio source name, not an ALSA name
     #[cfg(target_os = "linux")]
     let (device, pulse_source) = {
-        eprintln!("[audio] Looking for 'pipewire' or 'default' ALSA input device...");
+        logln!("[audio] Looking for 'pipewire' or 'default' ALSA input device...");
         let devices: Vec<_> = host.input_devices()
             .map_err(|e| e.to_string())?
             .collect();
 
-        eprintln!("[audio] Available ALSA input devices:");
+        logln!("[audio] Available ALSA input devices:");
         for d in &devices {
             if let Ok(n) = d.name() {
-                eprintln!("[audio]   - '{}'", n);
+                logln!("[audio]   - '{}'", n);
             }
         }
 
@@ -1542,9 +1649,9 @@ fn create_input_stream(
             .or_else(|| host.default_input_device())
             .ok_or_else(|| "No pipewire/default input device available".to_string())?;
 
-        eprintln!("[audio] Using ALSA input device: {:?}", dev.name());
+        logln!("[audio] Using ALSA input device: {:?}", dev.name());
         if let Some(name) = device_name {
-            eprintln!("[audio] Will route to PulseAudio source: {}", name);
+            logln!("[audio] Will route to PulseAudio source: {}", name);
         }
 
         (dev, device_name.map(|s| s.to_string()))
@@ -1552,13 +1659,7 @@ fn create_input_stream(
 
     #[cfg(not(target_os = "linux"))]
     let device = if let Some(name) = device_name {
-        let devices: Vec<_> = host.input_devices()
-            .map_err(|e| e.to_string())?
-            .collect();
-
-        devices.iter()
-            .find(|d| d.name().map(|n| n == name).unwrap_or(false))
-            .cloned()
+        find_device(&host, name, true)
             .or_else(|| host.default_input_device())
             .ok_or_else(|| format!("Input device '{}' not found", name))?
     } else {
@@ -1570,13 +1671,13 @@ fn create_input_stream(
         .default_input_config()
         .map_err(|e| e.to_string())?;
 
-    eprintln!("[audio] Input device config: channels={}, sample_rate={}, format={:?}",
+    logln!("[audio] Input device config: channels={}, sample_rate={}, format={:?}",
         supported.channels(), supported.sample_rate().0, supported.sample_format());
-    eprintln!("[audio] Input device name: {:?}", device.name());
+    logln!("[audio] Input device name: {:?}", device.name());
 
     let channels = supported.channels() as usize;
     let input_rate = supported.sample_rate().0 as f32;
-    eprintln!("[audio] Resampling mic {} Hz -> {} Hz", input_rate, target_sample_rate);
+    logln!("[audio] Resampling mic {} Hz -> {} Hz", input_rate, target_sample_rate);
 
     // Capture baseline source-output IDs before creating stream
     #[cfg(target_os = "linux")]
@@ -1853,6 +1954,16 @@ fn build_playback_stream<T: cpal::SizedSample + FromSample<f32>>(
 /// rate, the producer rate and consumer rate diverge, ring buffer overflows,
 /// and audio comes out pitched-down + scratchy. cpal's `default_output_config()`
 /// returns what the stream will actually negotiate — that's the right answer.
+#[cfg(windows)]
+fn query_output_sample_rate(device_name: Option<&str>) -> f32 {
+    resolve_output_device(device_name, "output")
+        .ok()
+        .and_then(|(d, _)| d.default_output_config().ok())
+        .map(|c| c.sample_rate().0 as f32)
+        .unwrap_or(48000.0)
+}
+
+#[cfg(not(windows))]
 fn query_output_sample_rate(device_name: Option<&str>) -> f32 {
     let host = cpal::default_host();
 
@@ -1906,8 +2017,8 @@ fn query_output_sample_rate(device_name: Option<&str>) -> f32 {
 #[cfg(target_os = "linux")]
 fn route_local_stream_to_default_speakers_with_baseline(existing_ids: Vec<String>) {
     thread::spawn(move || {
-        eprintln!("[audio] Routing NEW local sidetone to default speakers...");
-        eprintln!("[audio] Existing sink-inputs before creation: {:?}", existing_ids);
+        logln!("[audio] Routing NEW local sidetone to default speakers...");
+        logln!("[audio] Existing sink-inputs before creation: {:?}", existing_ids);
 
         // Get the default sink name (user's real speakers)
         let default_sink = match Command::new("pactl")
@@ -1918,18 +2029,18 @@ fn route_local_stream_to_default_speakers_with_baseline(existing_ids: Vec<String
                 String::from_utf8_lossy(&output.stdout).trim().to_string()
             }
             _ => {
-                eprintln!("[audio] Could not get default sink, skipping stream routing");
+                logln!("[audio] Could not get default sink, skipping stream routing");
                 return;
             }
         };
 
         // Skip if default sink is VailZoomer
         if default_sink.to_lowercase().contains("vailzoomer") {
-            eprintln!("[audio] Default sink is VailZoomer, skipping routing");
+            logln!("[audio] Default sink is VailZoomer, skipping routing");
             return;
         }
 
-        eprintln!("[audio] Default sink for local output: {}", default_sink);
+        logln!("[audio] Default sink for local output: {}", default_sink);
 
         // Wait for our new stream to be registered
         for attempt in 1..=15 {
@@ -1945,34 +2056,34 @@ fn route_local_stream_to_default_speakers_with_baseline(existing_ids: Vec<String
 
             if new_ids.is_empty() {
                 if attempt == 15 {
-                    eprintln!("[audio] No new sink-input found for local sidetone after 15 attempts");
+                    logln!("[audio] No new sink-input found for local sidetone after 15 attempts");
                 }
                 continue;
             }
 
             // Route the first new stream to default speakers
             let sink_input_id = new_ids[0];
-            eprintln!("[audio] Found new sink-input for local sidetone: {} (attempt {})", sink_input_id, attempt);
+            logln!("[audio] Found new sink-input for local sidetone: {} (attempt {})", sink_input_id, attempt);
 
             match Command::new("pactl")
                 .args(["move-sink-input", sink_input_id, &default_sink])
                 .output()
             {
                 Ok(output) if output.status.success() => {
-                    eprintln!("[audio] Successfully routed local sidetone {} to {}", sink_input_id, default_sink);
+                    logln!("[audio] Successfully routed local sidetone {} to {}", sink_input_id, default_sink);
                     return;
                 }
                 Ok(output) => {
                     let stderr = String::from_utf8_lossy(&output.stderr);
-                    eprintln!("[audio] Failed to route local sidetone: {}", stderr);
+                    logln!("[audio] Failed to route local sidetone: {}", stderr);
                 }
                 Err(e) => {
-                    eprintln!("[audio] Error routing local sidetone: {}", e);
+                    logln!("[audio] Error routing local sidetone: {}", e);
                 }
             }
             return; // Don't retry after attempting to move
         }
-        eprintln!("[audio] Timeout waiting for local sidetone stream");
+        logln!("[audio] Timeout waiting for local sidetone stream");
     });
 }
 
@@ -2002,8 +2113,8 @@ fn get_sink_input_ids() -> Vec<String> {
 #[cfg(target_os = "linux")]
 fn route_sink_input_to_device_with_baseline(sink_name: String, existing_ids: Vec<String>) {
     thread::spawn(move || {
-        eprintln!("[audio] Routing NEW sink-input to PulseAudio sink: {}", sink_name);
-        eprintln!("[audio] Existing sink-inputs before creation: {:?}", existing_ids);
+        logln!("[audio] Routing NEW sink-input to PulseAudio sink: {}", sink_name);
+        logln!("[audio] Existing sink-inputs before creation: {:?}", existing_ids);
 
         // Wait for our new stream to be registered
         for attempt in 1..=15 {
@@ -2019,34 +2130,34 @@ fn route_sink_input_to_device_with_baseline(sink_name: String, existing_ids: Vec
 
             if new_ids.is_empty() {
                 if attempt == 15 {
-                    eprintln!("[audio] No new sink-input found after 15 attempts");
+                    logln!("[audio] No new sink-input found after 15 attempts");
                 }
                 continue;
             }
 
             // Route the first new stream (should be ours)
             let sink_input_id = new_ids[0];
-            eprintln!("[audio] Found new sink-input: {} (attempt {})", sink_input_id, attempt);
+            logln!("[audio] Found new sink-input: {} (attempt {})", sink_input_id, attempt);
 
             match Command::new("pactl")
                 .args(["move-sink-input", sink_input_id, &sink_name])
                 .output()
             {
                 Ok(output) if output.status.success() => {
-                    eprintln!("[audio] Successfully routed sink-input {} to {}", sink_input_id, sink_name);
+                    logln!("[audio] Successfully routed sink-input {} to {}", sink_input_id, sink_name);
                     return;
                 }
                 Ok(output) => {
                     let stderr = String::from_utf8_lossy(&output.stderr);
-                    eprintln!("[audio] Failed to route sink-input: {}", stderr);
+                    logln!("[audio] Failed to route sink-input: {}", stderr);
                 }
                 Err(e) => {
-                    eprintln!("[audio] Error routing sink-input: {}", e);
+                    logln!("[audio] Error routing sink-input: {}", e);
                 }
             }
             return; // Don't retry after attempting to move
         }
-        eprintln!("[audio] Timeout waiting for new sink-input");
+        logln!("[audio] Timeout waiting for new sink-input");
     });
 }
 
@@ -2076,8 +2187,8 @@ fn get_source_output_ids() -> Vec<String> {
 #[cfg(target_os = "linux")]
 fn route_source_output_to_device_with_baseline(source_name: String, existing_ids: Vec<String>) {
     thread::spawn(move || {
-        eprintln!("[audio] Routing NEW source-output to PulseAudio source: {}", source_name);
-        eprintln!("[audio] Existing source-outputs before creation: {:?}", existing_ids);
+        logln!("[audio] Routing NEW source-output to PulseAudio source: {}", source_name);
+        logln!("[audio] Existing source-outputs before creation: {:?}", existing_ids);
 
         // Wait for our new stream to be registered
         for attempt in 1..=15 {
@@ -2093,34 +2204,34 @@ fn route_source_output_to_device_with_baseline(source_name: String, existing_ids
 
             if new_ids.is_empty() {
                 if attempt == 15 {
-                    eprintln!("[audio] No new source-output found after 15 attempts");
+                    logln!("[audio] No new source-output found after 15 attempts");
                 }
                 continue;
             }
 
             // Route the first new stream (should be ours)
             let source_output_id = new_ids[0];
-            eprintln!("[audio] Found new source-output: {} (attempt {})", source_output_id, attempt);
+            logln!("[audio] Found new source-output: {} (attempt {})", source_output_id, attempt);
 
             match Command::new("pactl")
                 .args(["move-source-output", source_output_id, &source_name])
                 .output()
             {
                 Ok(output) if output.status.success() => {
-                    eprintln!("[audio] Successfully routed source-output {} to {}", source_output_id, source_name);
+                    logln!("[audio] Successfully routed source-output {} to {}", source_output_id, source_name);
                     return;
                 }
                 Ok(output) => {
                     let stderr = String::from_utf8_lossy(&output.stderr);
-                    eprintln!("[audio] Failed to route source-output: {}", stderr);
+                    logln!("[audio] Failed to route source-output: {}", stderr);
                 }
                 Err(e) => {
-                    eprintln!("[audio] Error routing source-output: {}", e);
+                    logln!("[audio] Error routing source-output: {}", e);
                 }
             }
             return; // Don't retry after attempting to move
         }
-        eprintln!("[audio] Timeout waiting for new source-output");
+        logln!("[audio] Timeout waiting for new source-output");
     });
 }
 
@@ -2195,5 +2306,67 @@ fn list_pulseaudio_sources() -> Option<Vec<DeviceInfo>> {
         None
     } else {
         Some(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn start() -> AudioCommand {
+        AudioCommand::Start { output_device: None, input_device: None, local_device: None }
+    }
+
+    #[test]
+    fn recovery_limit_trips_then_ages_out() {
+        let t0 = Instant::now();
+        let mut r = RecoveryLimiter::default();
+        for i in 0..MAX_RECOVERIES {
+            assert!(r.allow(t0 + Duration::from_millis(600 * i as u64)));
+        }
+        assert!(!r.allow(t0 + Duration::from_secs(5)));
+        assert!(r.allow(t0 + RECOVERY_WINDOW + Duration::from_secs(10)));
+        r.reset();
+        assert!(r.recent.is_empty());
+    }
+
+    #[test]
+    fn only_a_later_start_or_stop_supersedes() {
+        let mut q = VecDeque::from([AudioCommand::SetSidetoneRoute, AudioCommand::StopPlayback]);
+        assert!(!superseded(&q));
+        q.push_back(AudioCommand::Stop);
+        assert!(superseded(&q));
+        assert!(superseded(&VecDeque::from([start()])));
+    }
+
+    /// Handle whose audio thread never reads its queue, like one stuck in a
+    /// slow driver call.
+    fn stuck_handle() -> (AudioEngineHandle, Receiver<AudioCommand>) {
+        let (command_tx, rx) = unbounded();
+        let handle = AudioEngineHandle {
+            command_tx,
+            shared: Arc::new(Shared::new(600.0, 0.5)),
+            subscribers: Arc::new(parking_lot::Mutex::new(Vec::new())),
+        };
+        (handle, rx)
+    }
+
+    #[test]
+    fn slider_ticks_and_restarts_never_block_on_a_stuck_audio_thread() {
+        let (handle, rx) = stuck_handle();
+        let mut settings = Settings::default();
+        handle.apply_settings(&settings);
+        let queued = rx.len();
+        for i in 0..200 {
+            settings.mic_volume = i as f32 / 200.0;
+            handle.apply_settings(&settings);
+        }
+        assert_eq!(rx.len(), queued, "slider ticks must not queue commands");
+        // More than the old 16-slot queue held; this used to hang.
+        for _ in 0..50 {
+            handle.stop().unwrap();
+            handle.start(None).unwrap();
+        }
+        assert_eq!(rx.len(), queued + 100);
     }
 }

@@ -1,4 +1,5 @@
 import { ReactNode, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
 import { Modal } from "../shared/Modal";
 import { Button } from "../shared/Button";
 import { Callout } from "../shared/Callout";
@@ -85,6 +86,15 @@ export function TroubleshootingModal({ onClose, onOpenSettings }: Troubleshootin
           <li>Use Speed if dits and dahs feel too fast or slow for your keyer.</li>
           <li>If audio crackles, set Audio latency to Safe in Settings.</li>
         </Bullets>
+      ),
+    },
+    {
+      question: "The app is slow or freezes",
+      answer: (
+        <div className="space-y-2">
+          <p>Vail Zoomer keeps a log of what it was doing. Send us vail-zoomer.log and we can see where it got stuck.</p>
+          <Button onClick={() => void invoke("open_log_folder").catch((e) => console.error(e))}>Open log folder</Button>
+        </div>
       ),
     },
     {

@@ -1,6 +1,7 @@
 // Prevents additional console window on Windows in release
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod applog;
 mod audio;
 mod cw;
 mod input;
@@ -17,7 +18,7 @@ use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, Wry};
 
-use audio::{AudioEngineHandle, AudioEvent, DeviceInfo};
+use audio::{AudioEngineHandle, AudioEvent, DeviceLists, DeviceScanner};
 use input::{MidiEvent, MidiHandler, PortLister, TimedMidiEvent};
 use cw::CwEngine;
 use config::{BufferSizeMode, Settings};
@@ -91,7 +92,7 @@ impl SettingsSaver {
                 while rx.try_recv().is_ok() {}
                 let snapshot = settings.lock().clone();
                 if let Err(e) = snapshot.save() {
-                    eprintln!("[settings] Background save failed: {}", e);
+                    logln!("[settings] Background save failed: {}", e);
                 }
             }
         });
@@ -112,6 +113,7 @@ pub struct AppState {
     pub midi_handler: Arc<Mutex<MidiHandler>>,
     pub cw_engine: Arc<Mutex<CwEngine>>,
     saver: SettingsSaver,
+    scanner: DeviceScanner,
     midi_status: Arc<Mutex<MidiStatus>>,
     midi_devices: Arc<Mutex<Vec<String>>>,
     audio_running: Arc<AtomicBool>,
@@ -146,15 +148,18 @@ fn sync_adapter(handler: &mut MidiHandler, s: &Settings) {
 /// (practice mode and tray mute) on top. Saved settings are never modified by
 /// the overrides, so turning them off restores the user's values exactly.
 fn push_settings_to_engine(state: &AppState, engine: &AudioEngineHandle, s: &Settings) {
-    engine.apply_settings(s);
+    // Work out the effective values first and apply them once, so overrides
+    // never flip the route back and forth.
+    let mut s = s.clone();
     if s.practice_mode || state.mic_muted.load(Ordering::Relaxed) {
-        engine.set_mic_volume(0.0);
+        s.mic_volume = 0.0;
     }
     if s.practice_mode {
         // Nothing may reach the video app; the user still hears themselves.
-        engine.set_sidetone_volume(0.0);
-        engine.set_sidetone_route(audio::SidetoneRoute::LocalOnly);
+        s.sidetone_volume = 0.0;
+        s.sidetone_route = config::SidetoneRoute::LocalOnly;
     }
+    engine.apply_settings(&s);
 }
 
 /// Re-apply current settings to the engine if one exists.
@@ -256,7 +261,8 @@ fn get_midi_status(state: tauri::State<AppState>) -> MidiStatus {
     state.midi_status.lock().clone()
 }
 
-#[tauri::command]
+// Off the UI thread: opening a MIDI port can be slow.
+#[tauri::command(async)]
 fn connect_midi_device(
     app: AppHandle,
     state: tauri::State<AppState>,
@@ -295,8 +301,12 @@ fn connect_midi_device(
 }
 
 #[tauri::command]
-async fn list_audio_devices() -> Vec<DeviceInfo> {
-    AudioEngineHandle::list_output_devices()
+async fn list_devices(state: tauri::State<'_, AppState>) -> Result<DeviceLists, String> {
+    let (tx, mut rx) = tauri::async_runtime::channel(1);
+    state.scanner.request(move |lists| {
+        let _ = tx.try_send(lists);
+    });
+    rx.recv().await.ok_or_else(|| "Device scan failed".to_string())
 }
 
 #[tauri::command]
@@ -315,11 +325,6 @@ fn get_output_level(state: tauri::State<AppState>) -> f32 {
     } else {
         0.0
     }
-}
-
-#[tauri::command]
-async fn list_input_devices() -> Vec<DeviceInfo> {
-    AudioEngineHandle::list_input_devices()
 }
 
 /// Create the engine on first use and start forwarding its events.
@@ -608,18 +613,18 @@ fn start_midi_event_loop(app: AppHandle, state: AppState) {
             match rx.recv_timeout(TICK) {
                 Ok(TimedMidiEvent { event, at }) => match event {
                     MidiEvent::NoteOn { note, velocity } => {
-                        eprintln!("[midi] Note on: note={}, velocity={}", note, velocity);
+                        logln!("[midi] Note on: note={}, velocity={}", note, velocity);
                         // Adapter keyer modes send note 1 = dit, 2 = dah;
                         // passthrough sends C# (61) = dit, D (62) = dah.
                         let is_dit = note == 1 || note == 61;
                         process_key(&app, &state, true, is_dit, at);
                     }
                     MidiEvent::NoteOff { note } => {
-                        eprintln!("[midi] Note off: note={}", note);
+                        logln!("[midi] Note off: note={}", note);
                         process_key(&app, &state, false, false, at);
                     }
                     MidiEvent::ControlChange { controller, value } => {
-                        eprintln!("[midi] CC: controller={}, value={}", controller, value);
+                        logln!("[midi] CC: controller={}, value={}", controller, value);
                         handle_cc(&app, &state, controller, value);
                     }
                 },
@@ -668,7 +673,7 @@ fn poll_midi_connection(app: &AppHandle, state: &AppState, ports: &[String]) {
         }
         handler.disconnect();
         drop(handler);
-        eprintln!("[midi] '{}' disappeared", name);
+        logln!("[midi] '{}' disappeared", name);
         set_midi_status(app, state, MidiStatus::default());
         return;
     }
@@ -694,6 +699,9 @@ fn poll_midi_connection(app: &AppHandle, state: &AppState, ports: &[String]) {
 fn spawn_audio_event_forwarder(app: AppHandle, state: AppState, rx: Receiver<AudioEvent>) {
     thread::spawn(move || {
         for event in rx.iter() {
+            if let AudioEvent::RestartFailed { message } = &event {
+                logln!("[audio] Recovery failed: {}", message);
+            }
             match event {
                 AudioEvent::StreamError { stream, message } => emit_audio_status(
                     &app,
@@ -754,9 +762,10 @@ fn build_tray(app: &tauri::App, state: &AppState) -> tauri::Result<()> {
         state.settings.lock().practice_mode,
         None::<&str>,
     )?;
+    let logs = MenuItem::with_id(app, "logs", "Open log folder", true, None::<&str>)?;
     let separator = PredefinedMenuItem::separator(app)?;
     let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-    let menu = Menu::with_items(app, &[&show, &mute, &practice, &separator, &quit])?;
+    let menu = Menu::with_items(app, &[&show, &mute, &practice, &logs, &separator, &quit])?;
 
     *state.tray.lock() = Some(TrayItems { mute, practice });
 
@@ -777,6 +786,11 @@ fn build_tray(app: &tauri::App, state: &AppState) -> tauri::Result<()> {
                 "practice" => {
                     let enabled = !state.settings.lock().practice_mode;
                     apply_practice_mode(app, &state, enabled, true);
+                }
+                "logs" => {
+                    if let Err(e) = reveal_log() {
+                        logln!("[tray] {}", e);
+                    }
                 }
                 "quit" => app.exit(0),
                 _ => {}
@@ -856,7 +870,8 @@ fn is_linux_audio_setup_completed(state: tauri::State<AppState>) -> bool {
 /// the user clicks inside the app. On Windows it runs the bundled
 /// `VBCABLE_Setup_x64.exe` via a normal UAC elevation prompt; on other
 /// platforms it's a no-op error (VB-Cable is Windows-only).
-#[tauri::command]
+// Off the UI thread: this waits for the administrator prompt.
+#[tauri::command(async)]
 fn install_vbcable(app: tauri::AppHandle) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -991,7 +1006,72 @@ fn get_test_recording_state(state: tauri::State<AppState>) -> TestRecordingState
     }
 }
 
+/// Lets the UI add a line to the log file (stalls it notices on its side).
+#[tauri::command(async)]
+fn log_from_ui(message: String) {
+    let message: String = message.chars().filter(|c| !c.is_control()).take(500).collect();
+    logln!("[ui] {}", message);
+}
+
+fn reveal_log() -> Result<(), String> {
+    let path = applog::log_path().ok_or("Could not determine the log folder")?;
+    let dir = path.parent().ok_or("Could not determine the log folder")?;
+    #[cfg(target_os = "windows")]
+    let program = "explorer.exe";
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(target_os = "linux")]
+    let program = "xdg-open";
+    std::process::Command::new(program)
+        .arg(dir)
+        .spawn()
+        .map(|_| ())
+        .map_err(|e| format!("Could not open the log folder: {e}"))
+}
+
+#[tauri::command(async)]
+fn open_log_folder() -> Result<(), String> {
+    reveal_log()
+}
+
+/// Ping the UI thread and log when it stops answering, so a tester's log shows
+/// when the window froze and for how long.
+fn start_ui_watchdog(app: AppHandle) {
+    const INTERVAL: Duration = Duration::from_secs(2);
+    const STALL: Duration = Duration::from_millis(750);
+    thread::spawn(move || loop {
+        thread::sleep(INTERVAL);
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let sent = Instant::now();
+        if app.run_on_main_thread(move || { let _ = tx.send(()); }).is_err() {
+            return;
+        }
+        match rx.recv_timeout(STALL) {
+            Ok(()) => {}
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {
+                logln!("[watchdog] Window thread is not responding");
+                if rx.recv().is_err() {
+                    return;
+                }
+                logln!("[watchdog] Window thread was stuck for {} ms", sent.elapsed().as_millis());
+            }
+        }
+    });
+}
+
 fn main() {
+    applog::init();
+    logln!(
+        "=== Vail Zoomer {} on {} {} ({}), {} CPUs, webview {} ===",
+        env!("CARGO_PKG_VERSION"),
+        std::env::consts::OS,
+        tauri_plugin_os::version(),
+        std::env::consts::ARCH,
+        thread::available_parallelism().map_or(0, |n| n.get()),
+        tauri::webview_version().unwrap_or_else(|_| "unknown".to_string()),
+    );
+
     tauri::Builder::default()
         .plugin(tauri_plugin_shell::init())
         .plugin(tauri_plugin_os::init())
@@ -1010,6 +1090,7 @@ fn main() {
 
             let state = AppState {
                 saver: SettingsSaver::spawn(Arc::clone(&settings)),
+                scanner: DeviceScanner::spawn(),
                 settings,
                 audio_engine: Arc::new(Mutex::new(None)),
                 midi_handler: Arc::new(Mutex::new(MidiHandler::new())),
@@ -1026,12 +1107,13 @@ fn main() {
 
             if let Err(e) = build_tray(app, &state) {
                 // The app is fully usable without a tray icon.
-                eprintln!("[tray] Could not create tray icon: {}", e);
+                logln!("[tray] Could not create tray icon: {}", e);
             }
 
             start_midi_event_loop(app.handle().clone(), state.clone());
             start_midi_poller(app.handle().clone(), state.clone());
             start_level_emitter(app.handle().clone(), state.clone());
+            start_ui_watchdog(app.handle().clone());
 
             // The first connect can win the race against the webview's
             // listeners; repeat the status once the page has had time to load.
@@ -1056,10 +1138,11 @@ fn main() {
             list_midi_devices,
             get_midi_status,
             connect_midi_device,
-            list_audio_devices,
+            list_devices,
             get_mic_level,
             get_output_level,
-            list_input_devices,
+            log_from_ui,
+            open_log_folder,
             start_audio,
             start_audio_with_devices,
             start_audio_with_all_devices,

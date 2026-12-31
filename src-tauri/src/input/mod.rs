@@ -1,3 +1,4 @@
+use crate::logln;
 use midir::{MidiInput, MidiInputConnection, MidiOutput, MidiOutputConnection};
 use crossbeam_channel::{unbounded, Receiver, Sender};
 use std::time::{Duration, Instant};
@@ -215,16 +216,16 @@ impl MidiHandler {
                     // CC0 = 0 switches the adapter into MIDI mode
                     let mode_switch = [0xB0, vail::CC_MODE, vail::MODE_MIDI];
                     if let Err(e) = conn.send(&mode_switch) {
-                        eprintln!("Warning: Failed to send MIDI mode switch: {}", e);
+                        logln!("Warning: Failed to send MIDI mode switch: {}", e);
                     } else {
                         println!("Sent MIDI mode switch command to Vail adapter");
                     }
                     self.output_connection = Some(conn);
                 }
-                Err(e) => eprintln!("Warning: Could not connect MIDI output: {}", e),
+                Err(e) => logln!("Warning: Could not connect MIDI output: {}", e),
             }
         } else {
-            eprintln!("Warning: MIDI output port '{}' not found", device_name);
+            logln!("Warning: MIDI output port '{}' not found", device_name);
         }
 
         Ok(())

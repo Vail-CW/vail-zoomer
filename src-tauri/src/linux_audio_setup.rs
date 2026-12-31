@@ -17,6 +17,7 @@
 // load-module ABI.
 
 #[cfg(target_os = "linux")]
+use crate::logln;
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::path::PathBuf;
@@ -657,7 +658,7 @@ pub fn cleanup_orphan_modules_at_startup() {
         .count();
 
     if sink_count > 1 || source_count > 1 {
-        eprintln!(
+        logln!(
             "[linux_audio] Found duplicate VailZoomer modules (sinks={}, sources={}); collapsing",
             sink_count, source_count
         );
@@ -690,7 +691,7 @@ pub fn remove_virtual_audio_devices() -> Result<(), String> {
         .output();
 
     let unloaded = unload_vailzoomer_modules();
-    eprintln!("[linux_audio] Removed {} VailZoomer module(s)", unloaded);
+    logln!("[linux_audio] Removed {} VailZoomer module(s)", unloaded);
 
     remove_asoundrc_block();
     Ok(())

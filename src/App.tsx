@@ -12,6 +12,7 @@ import { Step4VideoAppTips } from "./components/steps/Step4VideoAppTips";
 import { OperationalView } from "./components/main/OperationalView";
 import { SettingsSheet } from "./components/main/SettingsSheet";
 import { HelpModal } from "./components/main/HelpModal";
+import { fetchDevices } from "./deviceLists";
 import { TroubleshootingModal } from "./components/main/TroubleshootingModal";
 import { Button } from "./components/shared/Button";
 import { findVirtualOutput } from "./components/audio/audioHelpers";
@@ -86,6 +87,8 @@ type AppMode = "wizard" | "main" | "video-tips";
 // can sweep the slate clean.
 const WIZARD_VERSION = "v3";
 const WIZARD_COMPLETE_KEY = `vail-zoomer-wizard-complete-${WIZARD_VERSION}`;
+// Device picker opens and window focus also refresh the list, so this can be slow.
+const DEVICE_POLL_MS = 10000;
 
 const MIN_WINDOW = { w: 680, h: 600 };
 
@@ -290,10 +293,7 @@ function App() {
       invoke<string[]>("list_midi_devices").then(setMidiDevices).catch(() => {});
 
       // List audio devices
-      const [inputDeviceList, outputDeviceList] = await Promise.all([
-        invoke<DeviceInfo[]>("list_input_devices"),
-        invoke<DeviceInfo[]>("list_audio_devices"),
-      ]);
+      const { inputs: inputDeviceList, outputs: outputDeviceList } = await fetchDevices();
       setInputDevices(inputDeviceList);
       setOutputDevices(outputDeviceList);
 
@@ -503,13 +503,14 @@ function App() {
   // Also auto-restart audio when the device list changes so streams use the correct device/sample rate
   const prevInputDevicesRef = useRef<string>("");
   const prevOutputDevicesRef = useRef<string>("");
+  const pollBusyRef = useRef(false);
   useEffect(() => {
     const interval = setInterval(async () => {
+      // Never start a check while the last one (or its restart) is still going.
+      if (pollBusyRef.current) return;
+      pollBusyRef.current = true;
       try {
-        const [newInputDevices, newOutputDevices] = await Promise.all([
-          invoke<DeviceInfo[]>("list_input_devices"),
-          invoke<DeviceInfo[]>("list_audio_devices"),
-        ]);
+        const { inputs: newInputDevices, outputs: newOutputDevices } = await fetchDevices();
 
         // Build a comparable string of device names
         const newInputKey = newInputDevices.map(d => d.internal_name).sort().join("|");
@@ -544,8 +545,10 @@ function App() {
         }
       } catch {
         // Ignore errors during polling
+      } finally {
+        pollBusyRef.current = false;
       }
-    }, 5000);
+    }, DEVICE_POLL_MS);
 
     return () => clearInterval(interval);
   }, [audioStarted, selectedOutputDevice, selectedInputDevice, selectedLocalDevice, currentOS]);
@@ -809,16 +812,37 @@ function App() {
   // without forcing the user to restart the app.
   const refreshDeviceLists = async () => {
     try {
-      const [inputDeviceList, outputDeviceList] = await Promise.all([
-        invoke<DeviceInfo[]>("list_input_devices"),
-        invoke<DeviceInfo[]>("list_audio_devices"),
-      ]);
+      const { inputs: inputDeviceList, outputs: outputDeviceList } = await fetchDevices();
       setInputDevices(inputDeviceList);
       setOutputDevices(outputDeviceList);
     } catch (err) {
       console.error("Failed to refresh device lists:", err);
     }
   };
+
+  // Note in the log when the page itself stalls, to tell a frozen UI apart from
+  // a frozen window thread (which the backend watches).
+  useEffect(() => {
+    const TICK_MS = 1000;
+    let last = performance.now();
+    let wasHidden = document.hidden;
+    const onVisibility = () => { wasHidden = true; };
+    document.addEventListener("visibilitychange", onVisibility);
+    const id = setInterval(() => {
+      const now = performance.now();
+      const late = now - last - TICK_MS;
+      last = now;
+      // Hidden pages get throttled timers; that is not a stall.
+      if (late > 750 && !wasHidden) {
+        invoke("log_from_ui", { message: `Page stalled for ${Math.round(late)} ms` }).catch(() => {});
+      }
+      wasHidden = document.hidden;
+    }, TICK_MS);
+    return () => {
+      clearInterval(id);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, []);
 
   // Refresh device lists when the user switches back to the app — handles the
   // "I just connected my BT headphones, alt-tabbed back" case.
@@ -846,10 +870,7 @@ function App() {
 
       // Refresh device lists to include newly created VailZoomer devices
       setLinuxSetupLog(prev => [...prev, "Refreshing device lists..."]);
-      const [inputDeviceList, outputDeviceList] = await Promise.all([
-        invoke<DeviceInfo[]>("list_input_devices"),
-        invoke<DeviceInfo[]>("list_audio_devices"),
-      ]);
+      const { inputs: inputDeviceList, outputs: outputDeviceList } = await fetchDevices();
       setInputDevices(inputDeviceList);
       setOutputDevices(outputDeviceList);
 
