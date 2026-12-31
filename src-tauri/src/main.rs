@@ -709,7 +709,11 @@ fn spawn_audio_event_forwarder(app: AppHandle, state: AppState, rx: Receiver<Aud
                     "restarting",
                     Some(format!("Audio {} stream problem: {}", stream, message)),
                 ),
-                AudioEvent::Restarted => emit_audio_status(&app, &state, "running", None),
+                // Audio is still running, so leave `audio_running` alone.
+                AudioEvent::MicProblem { message } => {
+                    let _ = app.emit("audio:status", AudioStatus { state: "warning", message: Some(message) });
+                }
+                AudioEvent::MicRecovered | AudioEvent::Restarted => emit_audio_status(&app, &state, "running", None),
                 AudioEvent::RestartFailed { message } => {
                     emit_audio_status(&app, &state, "error", Some(message))
                 }

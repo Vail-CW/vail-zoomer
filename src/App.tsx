@@ -15,7 +15,7 @@ import { HelpModal } from "./components/main/HelpModal";
 import { fetchDevices } from "./deviceLists";
 import { TroubleshootingModal } from "./components/main/TroubleshootingModal";
 import { Button } from "./components/shared/Button";
-import { findVirtualOutput } from "./components/audio/audioHelpers";
+import { findVirtualOutput, isVirtualInput } from "./components/audio/audioHelpers";
 import { ToastStack, ToastItem, ToastKind } from "./components/shared/Toast";
 import { useTheme } from "./hooks/useTheme";
 
@@ -52,7 +52,7 @@ interface Settings {
 }
 
 type AudioStatusPayload = {
-  state: "running" | "restarting" | "error" | "stopped";
+  state: "running" | "restarting" | "warning" | "error" | "stopped";
   message: string | null;
 };
 type MidiStatusPayload = {
@@ -301,12 +301,14 @@ function App() {
       // one for them — the user chooses their microphone explicitly in Step 3.
       // Virtual devices (VailZoomer/BlackHole/VB-Cable) are routing endpoints,
       // not mics, so they can never be the saved input either.
-      const realInputs = inputDeviceList.filter((d) => {
-        const n = (d.internal_name + " " + d.display_name).toLowerCase();
-        return !n.includes("vailzoomer") && !n.includes("vail zoomer")
-          && !n.includes("blackhole")
-          && !n.includes("cable") && !n.includes("vb-audio");
-      });
+      const realInputs = inputDeviceList.filter((d) => !isVirtualInput(d));
+      // Old versions could save a virtual cable as the mic. Forget it for good,
+      // or audio below would start with it even though the picker looks empty.
+      const savedInput = savedSettings.input_device;
+      if (savedInput && isVirtualInput({ display_name: savedInput, internal_name: savedInput })) {
+        savedSettings.input_device = null;
+        updateSettings({ input_device: null });
+      }
       const savedInputStillValid = savedSettings.input_device
         && realInputs.some((d) => d.internal_name === savedSettings.input_device);
       if (!savedInputStillValid) {
@@ -462,6 +464,8 @@ function App() {
           dismissToast("audio-status");
         } else if (state === "restarting") {
           pushToast("audio-status", "warning", message || "Audio device lost, restarting");
+        } else if (state === "warning") {
+          pushToast("audio-status", "warning", message || "Microphone problem", true);
         } else if (state === "error") {
           pushToast("audio-status", "error", message || "Audio error", true);
         } else if (state === "stopped") {

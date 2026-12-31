@@ -1,6 +1,6 @@
 [package]
 name = "vail-zoomer"
-version = "0.5.1"
+version = "0.5.2"
 description = "CW sidetone + microphone merger for video conferencing"
 authors = ["Brett"]
 edition = "2021"

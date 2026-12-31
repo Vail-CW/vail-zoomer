@@ -1,7 +1,8 @@
 mod devices;
 mod sidetone;
+mod slot;
 
-use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
+use cpal::traits::{DeviceTrait, HostTrait};
 use cpal::{Device, FromSample, Stream, StreamConfig, SupportedBufferSize, SupportedStreamConfig};
 use crossbeam_channel::{bounded, unbounded, Receiver, Sender};
 use crossbeam_queue::ArrayQueue;
@@ -17,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use crate::config::{BufferSizeMode, Settings};
 use crate::logln;
+use slot::{Busy, Slot};
 
 #[cfg(target_os = "linux")]
 use std::process::Command;
@@ -177,6 +179,19 @@ pub enum AudioEvent {
     RestartFailed { message: String },
     /// The backend said a device disappeared (unplugged, disabled, ...).
     DeviceLost,
+    /// The mic could not be opened or is stuck; everything else keeps working.
+    MicProblem { message: String },
+    /// A mic that was reported as stuck opened after all.
+    MicRecovered,
+}
+
+/// Virtual cables are where our own output goes, so recording from one would
+/// feed the app back into itself. Mirrors `isVirtualInput` in the UI.
+fn is_virtual_input(name: &str) -> bool {
+    let n = name.to_lowercase();
+    ["vailzoomer", "vail zoomer", "blackhole", "vb-audio", "vb-cable", "cable input", "cable output"]
+        .iter()
+        .any(|v| n.contains(v))
 }
 
 /// Mic ring buffer: how much mic audio we try to keep queued (latency vs.
@@ -686,23 +701,78 @@ struct StartConfig {
     local_device: Option<String>,
 }
 
-/// Owns the cpal streams (which are not Send) on the audio thread.
+/// Where opening the mic stands. Nothing waits for it, so a stuck mic can't
+/// hold up the output or the next command.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MicState {
+    Idle,
+    Opening,
+    /// Past the time limit and reported, but it may still come good.
+    Stuck,
+}
+
+fn device_label(what: &str, name: Option<&str>) -> String {
+    match name {
+        Some(n) => n.to_string(),
+        None => format!("Default {}", what),
+    }
+}
+
+/// Controls the streams. Each one lives on its own thread (see `slot`).
 struct Engine {
     shared: Arc<Shared>,
     fault_tx: Sender<StreamFault>,
-    output_stream: Option<Stream>,
-    local_stream: Option<Stream>,
-    input_stream: Option<Stream>,
-    playback_stream: Option<Stream>,
+    output_stream: Option<Slot>,
+    local_stream: Option<Slot>,
+    input_stream: Option<Slot>,
+    playback_stream: Option<Slot>,
+    /// Events raised while building streams, for the control loop to send.
+    #[cfg(not(windows))]
+    events: Vec<AudioEvent>,
+    mic_state: MicState,
+    busy: Busy,
     config: Option<StartConfig>,
     running: bool,
 }
 
 impl Engine {
     fn drop_main_streams(&mut self) {
-        self.output_stream = None;
-        self.local_stream = None;
-        self.input_stream = None;
+        self.mic_state = MicState::Idle;
+        for slot in [self.output_stream.take(), self.local_stream.take(), self.input_stream.take()] {
+            if let Some(slot) = slot {
+                slot.close(&mut self.busy);
+            }
+        }
+        self.shared.mic_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
+    }
+
+    /// Report the mic once it opens, fails, or takes too long.
+    fn poll_mic(&mut self) -> Option<AudioEvent> {
+        if self.mic_state == MicState::Idle {
+            return None;
+        }
+        let slot = self.input_stream.as_ref()?;
+        let ms = slot.elapsed().as_millis();
+        match slot.poll() {
+            Some(Ok(())) => {
+                logln!("[audio] Mic input started after {} ms: {}", ms, slot.device());
+                let was = std::mem::replace(&mut self.mic_state, MicState::Idle);
+                (was == MicState::Stuck).then_some(AudioEvent::MicRecovered)
+            }
+            Some(Err(e)) => {
+                logln!("[audio] Failed to start mic input after {} ms: {}", ms, e);
+                let message = format!("Could not open microphone {}: {}", slot.device(), e);
+                self.mic_state = MicState::Idle;
+                self.input_stream = None;
+                Some(AudioEvent::MicProblem { message })
+            }
+            None if self.mic_state == MicState::Opening && slot.overdue() => {
+                logln!("[audio] Mic {} still not open after {} ms (STUCK)", slot.device(), ms);
+                self.mic_state = MicState::Stuck;
+                Some(AudioEvent::MicProblem { message: slot::stuck_message(slot.device()) })
+            }
+            None => None,
+        }
     }
 
     /// (Re)build mic input, main output and, if the route needs it, the local
@@ -724,7 +794,7 @@ impl Engine {
         let started = Instant::now();
         self.drop_main_streams();
         logln!("[audio] Closed old streams in {} ms", started.elapsed().as_millis());
-        let shared = &self.shared;
+        let shared = Arc::clone(&self.shared);
 
         // Stale edges from before this (re)start must not replay.
         while shared.key_queue_out.pop().is_some() {}
@@ -732,7 +802,10 @@ impl Engine {
 
         // Output rate is resolved up-front so the mic resampler can target it.
         // Without this, a 44.1 kHz mic feeding a 48 kHz cable sounds garbled.
-        let target_rate = query_output_sample_rate(cfg.output_device.as_deref());
+        let output_label = device_label("output", cfg.output_device.as_deref());
+        let name = cfg.output_device.clone();
+        let target_rate = slot::query(&mut self.busy, &output_label, move || query_output_sample_rate(name.as_deref()))
+            .unwrap_or(48000.0);
         logln!("[audio] Output lookup done at {} ms", started.elapsed().as_millis());
         logln!("[audio] Target output sample rate (for mic resampler): {} Hz", target_rate);
 
@@ -745,35 +818,34 @@ impl Engine {
             let _ = producer.try_push(0.0);
         }
 
-        match create_input_stream(
-            cfg.input_device.as_deref(),
-            producer,
-            Arc::clone(shared),
-            target_rate,
-            target_fill,
-            self.fault_tx.clone(),
-        ) {
-            Ok(stream) => match stream.play() {
-                Ok(()) => {
-                    self.input_stream = Some(stream);
-                    logln!("[audio] Mic input started: {:?}", cfg.input_device);
-                }
-                Err(e) => logln!("[audio] Failed to start mic input: {}", e),
-            },
-            Err(e) => logln!("[audio] Failed to create mic input stream: {}", e),
+        match cfg.input_device.clone() {
+            None => logln!("[audio] No microphone chosen, running without one"),
+            Some(name) if is_virtual_input(&name) => {
+                logln!("[audio] Not using virtual cable as the microphone: {}", name)
+            }
+            Some(name) => {
+                let (shared, fault_tx) = (Arc::clone(&shared), self.fault_tx.clone());
+                self.input_stream = Some(Slot::open(&mut self.busy, name.clone(), move || {
+                    create_input_stream(Some(&name), producer, shared, target_rate, target_fill, fault_tx)
+                }));
+                self.mic_state = MicState::Opening;
+            }
+        }
+        // Linux pins routing through process-wide env vars and macOS may be
+        // showing a permission prompt, so there streams open one at a time.
+        #[cfg(not(windows))]
+        while self.mic_state == MicState::Opening {
+            if let Some(event) = self.poll_mic() {
+                self.events.push(event);
+            }
+            thread::sleep(Duration::from_millis(5));
         }
 
-        logln!("[audio] Mic step done at {} ms", started.elapsed().as_millis());
-
-        let stream = create_output_stream(
-            cfg.output_device.as_deref(),
-            Arc::clone(shared),
-            consumer,
-            target_fill,
-            self.fault_tx.clone(),
-        )?;
-        stream.play().map_err(|e| format!("Failed to start audio output: {}", e))?;
-        self.output_stream = Some(stream);
+        let (name, fault_tx) = (cfg.output_device.clone(), self.fault_tx.clone());
+        let slot = Slot::open(&mut self.busy, output_label, move || {
+            create_output_stream(name.as_deref(), shared, consumer, target_fill, fault_tx)
+        });
+        self.output_stream = Some(slot.wait(&mut self.busy)?);
         logln!("[audio] Audio output started at {} ms", started.elapsed().as_millis());
 
         self.config = Some(cfg.clone());
@@ -789,39 +861,46 @@ impl Engine {
         }
         let local_device = self.config.as_ref().and_then(|c| c.local_device.clone());
         logln!("[audio] Creating local output stream with device: {:?}", local_device);
-        match create_local_output_stream(local_device.as_deref(), Arc::clone(&self.shared), self.fault_tx.clone()) {
-            Ok(stream) => match stream.play() {
-                Ok(()) => {
-                    self.local_stream = Some(stream);
-                    logln!("[audio] Local sidetone output started");
-                }
-                Err(e) => logln!("[audio] Failed to start local output: {}", e),
-            },
-            Err(e) => logln!("[audio] Failed to create local output stream: {}", e),
+        let label = device_label("output", local_device.as_deref());
+        let (shared, fault_tx) = (Arc::clone(&self.shared), self.fault_tx.clone());
+        let slot = Slot::open(&mut self.busy, label, move || {
+            create_local_output_stream(local_device.as_deref(), shared, fault_tx)
+        });
+        match slot.wait(&mut self.busy) {
+            Ok(slot) => {
+                self.local_stream = Some(slot);
+                logln!("[audio] Local sidetone output started");
+            }
+            Err(e) => logln!("[audio] Failed to start local output: {}", e),
         }
     }
 
     fn start_playback(&mut self, device: Option<&str>) {
-        self.playback_stream = None;
+        self.stop_playback();
         // Copy out under the lock here (control thread), so the callback can
         // own plain data and never touch the mutex.
         let recording = self.shared.recording_buffer.lock().clone();
         let rec_rate = self.shared.sample_rate.load(Ordering::Relaxed) as f32;
-        match create_playback_stream(device, recording, rec_rate, Arc::clone(&self.shared), self.fault_tx.clone()) {
-            Ok(stream) => match stream.play() {
-                Ok(()) => {
-                    self.playback_stream = Some(stream);
-                    logln!("[audio] Playback started");
-                }
-                Err(e) => {
-                    logln!("[audio] Failed to start playback: {}", e);
-                    self.shared.is_playing.store(false, Ordering::Relaxed);
-                }
-            },
+        let name = device.map(str::to_string);
+        let (shared, fault_tx) = (Arc::clone(&self.shared), self.fault_tx.clone());
+        let slot = Slot::open(&mut self.busy, device_label("output", device), move || {
+            create_playback_stream(name.as_deref(), recording, rec_rate, shared, fault_tx)
+        });
+        match slot.wait(&mut self.busy) {
+            Ok(slot) => {
+                self.playback_stream = Some(slot);
+                logln!("[audio] Playback started");
+            }
             Err(e) => {
-                logln!("[audio] Failed to create playback stream: {}", e);
+                logln!("[audio] Failed to start playback: {}", e);
                 self.shared.is_playing.store(false, Ordering::Relaxed);
             }
+        }
+    }
+
+    fn stop_playback(&mut self) {
+        if let Some(slot) = self.playback_stream.take() {
+            slot.close(&mut self.busy);
         }
     }
 }
@@ -867,7 +946,8 @@ fn superseded(pending: &VecDeque<AudioCommand>) -> bool {
     pending.iter().any(|c| matches!(c, AudioCommand::Start { .. } | AudioCommand::Stop))
 }
 
-/// Audio thread that owns the cpal Streams (not Send)
+/// Audio control thread. Never calls a driver directly, so it always gets
+/// back to its commands.
 fn audio_thread(command_rx: Receiver<AudioCommand>, shared: Arc<Shared>, subscribers: Subscribers) {
     let (fault_tx, fault_rx) = bounded::<StreamFault>(16);
     let mut engine = Engine {
@@ -877,6 +957,10 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared: Arc<Shared>, subscri
         local_stream: None,
         input_stream: None,
         playback_stream: None,
+        #[cfg(not(windows))]
+        events: Vec::new(),
+        mic_state: MicState::Idle,
+        busy: Busy::default(),
         config: None,
         running: false,
     };
@@ -940,14 +1024,22 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared: Arc<Shared>, subscri
             }
             Ok(AudioCommand::StopPlayback) => {
                 logln!("[audio] Stopping playback");
-                engine.playback_stream = None;
+                engine.stop_playback();
             }
             Ok(AudioCommand::Shutdown) | Err(crossbeam_channel::RecvTimeoutError::Disconnected) => {
                 engine.drop_main_streams();
-                engine.playback_stream = None;
+                engine.stop_playback();
                 break;
             }
             Err(crossbeam_channel::RecvTimeoutError::Timeout) => {}
+        }
+
+        #[cfg(not(windows))]
+        for event in std::mem::take(&mut engine.events) {
+            emit(&subscribers, event);
+        }
+        if let Some(event) = engine.poll_mic() {
+            emit(&subscribers, event);
         }
 
         // Surface faults reported by stream error callbacks.
@@ -990,7 +1082,8 @@ fn audio_thread(command_rx: Receiver<AudioCommand>, shared: Arc<Shared>, subscri
             });
             // Last resort: the named devices may be gone for good, so try the defaults.
             if r.attempt >= RESTART_ATTEMPTS {
-                cfg = StartConfig { output_device: None, input_device: None, local_device: None };
+                // A microphone is never swapped for one the user didn't choose.
+                cfg = StartConfig { output_device: None, input_device: cfg.input_device, local_device: None };
             }
             logln!("[audio] Restart attempt {}/{}", r.attempt, RESTART_ATTEMPTS);
             match engine.build_streams(&cfg) {
@@ -1328,6 +1421,7 @@ struct MicInput {
     lowpass_state: f32,
     target_fill: f32,
     fill_avg: f32,
+    primed: bool,
 }
 
 impl MicInput {
@@ -1357,6 +1451,7 @@ impl MicInput {
             lowpass_state: 0.0,
             target_fill: target_fill as f32,
             fill_avg: target_fill as f32,
+            primed: false,
         }
     }
 
@@ -1364,6 +1459,13 @@ impl MicInput {
     where
         f32: FromSample<T>,
     {
+        // The output may have drained the initial silence while the mic was
+        // still opening. Top it up once so the first seconds don't crackle.
+        if !self.primed {
+            self.primed = true;
+            while (self.producer.occupied_len() as f32) < self.target_fill && self.producer.try_push(0.0).is_ok() {}
+        }
+
         // Proportional drift control on a smoothed fill level (the raw level
         // saw-tooths with every buffer). Fill above target -> consume input
         // slightly faster (fewer output samples), and vice versa.
@@ -1660,7 +1762,10 @@ fn create_input_stream(
     #[cfg(not(target_os = "linux"))]
     let device = if let Some(name) = device_name {
         find_device(&host, name, true)
-            .or_else(|| host.default_input_device())
+            .or_else(|| {
+                host.default_input_device()
+                    .filter(|d| d.name().map_or(false, |n| !is_virtual_input(&n)))
+            })
             .ok_or_else(|| format!("Input device '{}' not found", name))?
     } else {
         host.default_input_device()
@@ -2337,6 +2442,48 @@ mod tests {
         q.push_back(AudioCommand::Stop);
         assert!(superseded(&q));
         assert!(superseded(&VecDeque::from([start()])));
+    }
+
+    #[test]
+    fn virtual_cables_are_not_microphones() {
+        for n in ["CABLE Output (2- VB-Audio Virtual Cable)", "BlackHole 2ch", "VailZoomerMic"] {
+            assert!(is_virtual_input(n), "{n}");
+        }
+        for n in ["Microphone (Realtek(R) Audio)", "Microphone (USB Cable Mic)"] {
+            assert!(!is_virtual_input(n), "{n}");
+        }
+    }
+
+    #[test]
+    fn late_mic_starts_with_a_full_buffer() {
+        let shared = Arc::new(Shared::new(600.0, 0.5));
+        let (producer, consumer) = HeapRb::<f32>::new(1000).split();
+        let mut mic = MicInput::new(producer, shared, 1, 48000.0, 48000.0, 200);
+        mic.process(&[0.0f32; 10]);
+        assert!(consumer.occupied_len() >= 200);
+    }
+
+    /// Opens this computer's real devices: `cargo test real_devices -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn real_devices_open_and_restart() {
+        let (tx, rx) = bounded(1);
+        DeviceScanner::spawn().request(move |l| { let _ = tx.send(l); });
+        let lists = rx.recv().unwrap();
+        let find = |v: &[DeviceInfo], virt: bool| {
+            v.iter().map(|d| d.internal_name.clone()).find(|n| n.to_lowercase().contains("cable") == virt)
+        };
+        let out = find(&lists.outputs, true).or_else(|| find(&lists.outputs, false));
+        let handle = AudioEngineHandle::new(600.0, 0.0).unwrap();
+        let events = handle.subscribe();
+        for mic in [find(&lists.inputs, true), None, find(&lists.inputs, false), find(&lists.inputs, false)] {
+            handle.start_with_all_devices(out.clone(), mic, None, SidetoneRoute::Both).unwrap();
+            thread::sleep(Duration::from_secs(4));
+        }
+        println!("mic level {}", handle.get_mic_level());
+        handle.stop().unwrap();
+        thread::sleep(Duration::from_secs(1));
+        assert!(events.try_iter().map(|e| println!("{e:?}")).count() == 0);
     }
 
     /// Handle whose audio thread never reads its queue, like one stuck in a

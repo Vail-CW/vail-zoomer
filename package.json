@@ -1,6 +1,6 @@
 {
   "name": "vail-zoomer",
-  "version": "0.5.1",
+  "version": "0.5.2",
   "description": "Merge CW sidetone with microphone for video conferencing",
   "type": "module",
   "scripts": {
